@@ -1,0 +1,24 @@
+ANAND AI STUDIO — UPGRADED BUILD
+
+Included:
+- Refreshed light premium interface using white, lavender, pink and blue gradients.
+- Left navigation for Dashboard, KeywordWriter AI and Anand AI.
+- Anand AI conversation history saved in the local SQLite database, per signed-in user.
+- New Chat, open previous chat, delete chat and regenerate the latest answer.
+- Copy answer action.
+- Reuses the server-side Gemini API key from .env; no API key is bundled.
+
+Setup:
+1. Extract this folder.
+2. Copy your existing .env file into this folder (do not share it or commit it).
+3. Create/activate your virtual environment and install requirements:
+   python -m venv venv
+   Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+   .\venv\Scripts\Activate.ps1
+   python -m pip install -r requirements.txt
+4. Run: python app.py
+5. Open: http://127.0.0.1:5000
+
+The local database is created automatically as keywordwriter.db. Keep it to retain user accounts, keyword generations and Anand AI chat history. Do not delete it if you want to keep saved data.
+
+Note: Anand AI responses depend on the configured Gemini model, API quota and network availability. Live web search is not included in this build.
