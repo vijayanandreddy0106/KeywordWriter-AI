@@ -1,5 +1,6 @@
 import os
-import sqlite3
+import psycopg2
+from psycopg2.extras import DictCursor
 import secrets
 import smtplib
 from email.message import EmailMessage
@@ -20,49 +21,65 @@ app.config["SECRET_KEY"] = os.getenv("FLASK_SECRET_KEY") or os.urandom(32)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["JSON_SORT_KEYS"] = False
-DB_PATH = os.path.join(os.path.dirname(__file__), "keywordwriter.db")
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+
+class DatabaseCursor:
+    """Small SQLite-compatible cursor adapter for the existing application."""
+    def __init__(self, cursor, lastrowid=None):
+        self._cursor = cursor
+        self.lastrowid = lastrowid
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+
+class DatabaseConnection:
+    """PostgreSQL connection with qmark placeholders for minimal app changes."""
+    def __init__(self):
+        if not DATABASE_URL:
+            raise RuntimeError("DATABASE_URL is missing. Add your Supabase PostgreSQL connection string to the environment.")
+        self._conn = psycopg2.connect(DATABASE_URL, cursor_factory=DictCursor, connect_timeout=15, sslmode="require")
+
+    def execute(self, query, params=()):
+        sql = query.replace("?", "%s")
+        is_insert = sql.lstrip().upper().startswith("INSERT INTO")
+        if is_insert and " RETURNING " not in sql.upper():
+            sql = sql.rstrip().rstrip(";") + " RETURNING id"
+        cur = self._conn.cursor()
+        cur.execute(sql, params)
+        lastrowid = None
+        if is_insert:
+            inserted = cur.fetchone()
+            if inserted is not None:
+                lastrowid = inserted[0]
+        return DatabaseCursor(cur, lastrowid)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self._conn.commit()
+            else:
+                self._conn.rollback()
+        finally:
+            self._conn.close()
+        return False
+
 
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return DatabaseConnection()
 
 def init_db():
+    # Tables are managed in the Supabase SQL Editor; fail early if connection is missing.
     with db() as conn:
-        conn.execute("""CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            email TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL,
-            created_at TEXT NOT NULL
-        )""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS generations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            keyword TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            content TEXT NOT NULL,
-            user_id INTEGER
-        )""")
-        cols = [row["name"] for row in conn.execute("PRAGMA table_info(generations)").fetchall()]
-        if "user_id" not in cols:
-            conn.execute("ALTER TABLE generations ADD COLUMN user_id INTEGER")
-        conn.execute("""CREATE TABLE IF NOT EXISTS anand_conversations (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id INTEGER NOT NULL,
-            title TEXT NOT NULL DEFAULT 'New chat',
-            created_at TEXT NOT NULL,
-            updated_at TEXT NOT NULL
-        )""")
-        conn.execute("""CREATE TABLE IF NOT EXISTS anand_messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            conversation_id INTEGER NOT NULL,
-            user_id INTEGER NOT NULL,
-            role TEXT NOT NULL CHECK(role IN ('user','model')),
-            content TEXT NOT NULL,
-            created_at TEXT NOT NULL,
-            FOREIGN KEY(conversation_id) REFERENCES anand_conversations(id) ON DELETE CASCADE
-        )""")
+        conn.execute("SELECT 1")
+
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 def login_required(fn):
     @wraps(fn)
@@ -123,11 +140,6 @@ Give 5 specific suggestions for the intended audience.
         raise RuntimeError("Gemini returned an empty response. Please try again.")
     return result, []
 
-@app.get("/health")
-def health():
-    return jsonify(status="ok"), 200
-
-
 @app.get("/")
 def home():
     return render_template("home.html")
@@ -177,7 +189,7 @@ def signup():
                     session["user_id"] = cur.lastrowid
                     session["user_name"] = name
                 return redirect(url_for("dashboard"))
-            except sqlite3.IntegrityError:
+            except psycopg2.IntegrityError:
                 flash("An account with this email already exists. Please log in.", "error")
     return render_template("auth.html", mode="signup")
 
@@ -382,6 +394,11 @@ def api_anand_chat():
     # Multipart form allows a message plus PDF/image attachments.
     message = (request.form.get("message") or "").strip()
     conversation_id = request.form.get("conversation_id") or None
+    if conversation_id is not None:
+        try:
+            conversation_id = int(conversation_id)
+        except (TypeError, ValueError):
+            return jsonify(error="Invalid conversation ID. Start a new chat."), 400
     use_web = request.form.get("use_web", "false").lower() == "true"
     files = request.files.getlist("files")
     allowed_mimes = {"application/pdf", "image/png", "image/jpeg", "image/webp", "image/gif"}
